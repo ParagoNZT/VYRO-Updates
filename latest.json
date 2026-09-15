@@ -1,0 +1,7 @@
+{
+  "versionCode": 154,
+  "versionName": "0.23.8-updates",
+  "apkUrl": "https://github.com/ParagoNZT/VYRO-Updates/releases/download/v0.23.8-updates/VYRO-0.23.8-updates.apk",
+  "changelog": "Ajout de la recherche de mises à jour, du téléchargement sécurisé et de l’installation confirmée par Android.",
+  "sha256": ""
+}
