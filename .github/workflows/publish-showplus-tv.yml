@@ -1,0 +1,158 @@
+name: Publier une mise à jour SHOW+ TV
+
+'on':
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Tag de la préversion, par exemple showplus-tv-v2.0.19. Vide pour vérifier le canal.
+        type: string
+        required: false
+      publish:
+        description: Publier après vérification. Laisser décoché pour simuler.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-showplus-tv
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      manifest: ${{ steps.verify.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Vérifier le canal TV et les fichiers de la préversion
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          PUBLISH: ${{ inputs.publish }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="channels/showplus-tv.json"
+          package="com.vyro.tv.beta"
+          jq -e --arg package "$package" '
+            .packageName == $package and
+            (.versionCode | type == "number" and . >= 0 and floor == .)
+          ' "$manifest" >/dev/null
+          previous_code="$(jq -er '.versionCode' "$manifest")"
+          if [[ -z "$RELEASE_TAG" ]]; then
+            if [[ "$PUBLISH" == "true" ]]; then
+              echo "::error::Indiquez le tag de la préversion à publier."
+              exit 1
+            fi
+            endpoint="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/$manifest"
+            active="$(curl --fail --silent --show-error --retry 2 --max-time 30 --proto '=https' "$endpoint")"
+            jq -e --arg package "$package" '.packageName == $package and (.versionCode | type == "number")' <<< "$active" >/dev/null
+            printf 'Canal TV accessible. Code actuellement annoncé : %s.\n' "$(jq -r '.versionCode' <<< "$active")" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^showplus-tv-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Le tag doit suivre le format showplus-tv-v2.0.19."
+            exit 1
+          fi
+          version="${RELEASE_TAG#showplus-tv-v}"
+
+          release="$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,body,assets)"
+          jq -e '(.isDraft | not) and .isPrerelease' <<< "$release" >/dev/null
+          names="$(jq -r '.assets[].name' <<< "$release")"
+          grep -Fxq 'SHOWPlus-TV-standard.apk' <<< "$names"
+          grep -Fxq 'SHOWPlus-TV-sources.zip' <<< "$names"
+          jq -r '.body // ""' <<< "$release" > "$RUNNER_TEMP/showplus-tv-notes.txt"
+          download_base="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}"
+          curl --fail --silent --show-error --location --max-time 30 --proto '=https' --proto-redir '=https' --head \
+            "$download_base/SHOWPlus-TV-sources.zip" >/dev/null
+
+          build_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          expected_certificate="a5b3783e8284ed4743ccc6eb697ed0672ebbf8ec7fd69cc9b5a167a35675636a"
+          assets='{}'
+          code=''
+
+          verify_asset() {
+            local name="$1" expected_abis="$2" url="$download_base/$1"
+            local apk="$RUNNER_TEMP/$name"
+            local badging signing cert apk_code apk_version min_sdk digest
+            curl --fail --silent --show-error --location --retry 2 --max-time 180 \
+              --proto '=https' --proto-redir '=https' --output "$apk" "$url"
+            badging="$("$build_tools/aapt" dump badging "$apk")"
+            signing="$("$build_tools/apksigner" verify --print-certs "$apk")"
+            cert="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<< "$signing")"
+            if [[ "$cert" != "$expected_certificate" ]] || grep -q '^Signer #2 certificate' <<< "$signing"; then
+              echo "::error::La signature de $name ne correspond pas à SHOW+."
+              exit 1
+            fi
+            grep -Fq "package: name='$package' " <<< "$badging"
+            grep -q '^leanback-launchable-activity:' <<< "$badging"
+            if grep -q '^application-debuggable' <<< "$badging"; then
+              echo "::error::$name est un APK de débogage."
+              exit 1
+            fi
+            grep -Fxq "native-code: $expected_abis" <<< "$badging"
+            apk_code="$(sed -n "s/^package:.* versionCode='\([0-9]*\)'.*/\1/p" <<< "$badging")"
+            apk_version="$(sed -n "s/^package:.* versionName='\([^']*\)'.*/\1/p" <<< "$badging")"
+            min_sdk="$(sed -n "s/^sdkVersion:'\([0-9]*\)'.*/\1/p" <<< "$badging")"
+            if [[ ! "$apk_code" =~ ^[0-9]+$ || ! "$min_sdk" =~ ^[0-9]+$ || "$apk_version" != "$version" ]] ||
+               (( apk_code <= previous_code || apk_code <= 450 )) ||
+               [[ -n "$code" && "$code" != "$apk_code" ]]; then
+              echo "::error::Version invalide pour $name. Tous les APK doivent porter le même code, supérieur à la dernière publication et au code 450."
+              exit 1
+            fi
+            code="$apk_code"
+            digest="$(sha256sum "$apk" | cut -d ' ' -f 1)"
+            local abi
+            for abi in ${expected_abis//\'/}; do
+              assets="$(jq --arg abi "$abi" --arg url "$url" --arg hash "$digest" --argjson sdk "$min_sdk" \
+                '. + {($abi): {minSdk: $sdk, apkUrl: $url, sha256: $hash}}' <<< "$assets")"
+            done
+          }
+
+          verify_asset SHOWPlus-TV-standard.apk "'arm64-v8a' 'armeabi-v7a'"
+          if grep -Fxq 'SHOWPlus-TV-x86_64.apk' <<< "$names"; then
+            verify_asset SHOWPlus-TV-x86_64.apk "'x86_64'"
+          fi
+
+          candidate="$(jq -nc --arg package "$package" --argjson code "$code" --arg version "$version" \
+            --argjson assets "$assets" --rawfile notes "$RUNNER_TEMP/showplus-tv-notes.txt" \
+            '{packageName:$package,versionCode:$code,versionName:$version,changelog:$notes[:6000],assets:$assets}')"
+          printf 'manifest=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
+          printf 'Préversion %s vérifiée, code %s.\n' "$version" "$code" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    if: github.ref == 'refs/heads/main' && inputs.publish
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+      - name: Publier sur le canal TV
+        env:
+          CANDIDATE: ${{ needs.verify.outputs.manifest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="channels/showplus-tv.json"
+          previous_code="$(jq -er '.versionCode' "$manifest")"
+          code="$(jq -er --argjson previous "$previous_code" '
+            select(.packageName == "com.vyro.tv.beta") | .versionCode | select(. > $previous and . > 450)
+          ' <<< "$CANDIDATE")"
+          version="$(jq -er '.versionName' <<< "$CANDIDATE")"
+          jq . <<< "$CANDIDATE" > "$manifest"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- "$manifest"
+          git commit -m "Publier SHOW+ TV $version"
+          git push origin HEAD:main
+          printf 'SHOW+ TV %s est publié sur le canal (code %s).\n' "$version" "$code" >> "$GITHUB_STEP_SUMMARY"
